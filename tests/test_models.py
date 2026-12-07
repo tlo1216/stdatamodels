@@ -3,6 +3,7 @@ import gc
 import asdf
 import numpy as np
 import pytest
+from astropy.io import fits
 
 from stdatamodels import DataModel
 from stdatamodels.exceptions import ValidationWarning
@@ -405,18 +406,136 @@ def test_copy_model():
             assert hasattr(dm2, "meta")
 
 
+def _check_fitsrec_independent(copy_rec, rec):
+    """Assert that ``copy_rec`` is bound only to its own columns and buffer."""
+    assert copy_rec.columns is not rec.columns
+    for name in copy_rec.names:
+        copy_col = copy_rec.columns[name]
+        col = rec.columns[name]
+        assert copy_col is not col
+        assert copy_col._parent_fits_rec() is copy_rec
+        assert "array" not in copy_col.__dict__
+        np.testing.assert_array_equal(copy_col.array, copy_rec[name])
+        assert not np.shares_memory(copy_col.array, rec)
+    assert copy_rec._converted is not rec._converted
+    assert copy_rec._col_weakrefs is not rec._col_weakrefs
+    assert set(copy_rec._col_weakrefs) == set(copy_rec.columns.columns)
+
+
 def test_copy_fits_table_columns():
     """Changing a column of a copied model must not change the original."""
     with TableModel((3,)) as dm:
         copy_dm = dm.copy()
-
-        assert copy_dm.table.columns is not dm.table.columns
+        _check_fitsrec_independent(copy_dm.table, dm.table)
 
         copy_dm.table.columns["int16_column"].unit = "Jy"
         assert dm.table.columns["int16_column"].unit is None
 
         copy_dm.table["int16_column"][0] = 99
         assert dm.table["int16_column"][0] == 0
+        assert copy_dm.table.columns["int16_column"].array[0] == 99
+
+
+def _scaled_table_file(path):
+    """Write a FITS table with a TSCAL/TZERO column and return its path."""
+    hdu = fits.BinTableHDU.from_columns([fits.Column(name="x", format="J", array=[1, 2, 3])])
+    hdu.header["TSCAL1"] = 2
+    hdu.header["TZERO1"] = 10
+    hdu.writeto(path)
+    return path
+
+
+def test_copy_fits_table_scaled_column(tmp_path):
+    """An edit to a scaled column of the original is kept after the copy is read."""
+    with fits.open(_scaled_table_file(tmp_path / "scaled.fits"), memmap=False) as hdul:
+        rec = hdul[1].data
+        with DataModel() as dm:
+            dm._instance["tbl"] = rec
+            copy_rec = dm.copy()._instance["tbl"]
+            assert list(copy_rec["x"]) == [12, 14, 16]
+
+            rec["x"][0] = 42
+            assert list(copy_rec["x"]) == [12, 14, 16]
+            fits.BinTableHDU(rec).writeto(tmp_path / "saved.fits")
+
+    with fits.open(tmp_path / "saved.fits") as saved:
+        assert list(saved[1].data["x"]) == [42, 14, 16]
+
+
+def test_copy_fits_table_string_and_bool_columns():
+    """String and bool columns are cached converted; edits must not leak either way."""
+    hdu = fits.BinTableHDU.from_columns(
+        [
+            fits.Column(name="flag", format="L", array=[True, False, True]),
+            fits.Column(name="label", format="3A", array=["a", "b", "c"]),
+        ]
+    )
+    rec = hdu.data
+    assert list(rec["flag"]) == [True, False, True]
+    assert list(rec["label"]) == ["a", "b", "c"]
+    with DataModel() as dm:
+        dm._instance["tbl"] = rec
+        copy_dm = dm.copy()
+        copy_rec = copy_dm._instance["tbl"]
+        _check_fitsrec_independent(copy_rec, rec)
+
+        copy_rec["flag"][0] = False
+        copy_rec["label"][0] = "z"
+        assert list(rec["flag"]) == [True, False, True]
+        assert list(rec["label"]) == ["a", "b", "c"]
+
+        rec["flag"][1] = True
+        rec["label"][1] = "y"
+        assert list(copy_rec["flag"]) == [False, False, True]
+        assert list(copy_rec["label"]) == ["z", "b", "c"]
+
+
+def test_copy_fits_table_rename_column():
+    """Renaming a column of the copy updates the copy and not the original."""
+    with TableModel((3,)) as dm:
+        copy_dm = dm.copy()
+        copy_dm.table.columns["int16_column"].name = "renamed"
+
+        assert "renamed" in copy_dm.table.names
+        assert copy_dm.table["renamed"][0] == 0
+        assert "int16_column" in dm.table.names
+        assert "renamed" not in dm.table.names
+        assert dm.table.columns["int16_column"].name == "int16_column"
+        assert dm.table["int16_column"][0] == 0
+
+
+def test_copy_fits_table_from_file(tmp_path):
+    """A table read from a file keeps working once the original is gone."""
+    path = _scaled_table_file(tmp_path / "table.fits")
+    hdul = fits.open(path)
+    with DataModel() as dm:
+        dm._instance["tbl"] = hdul[1].data
+        copy_dm = dm.copy()
+    hdul.close()
+    del hdul, dm
+    gc.collect()
+
+    table = copy_dm._instance["tbl"]
+    assert list(table[1:3]["x"]) == [14, 16]
+    assert list(table.columns["x"].array) == [12, 14, 16]
+    assert table.columns["x"]._parent_fits_rec() is table
+
+
+def test_copy_cyclic_tree():
+    """A cycle in the tree copies, and a shared table is still shared."""
+    rec = fits.BinTableHDU.from_columns([fits.Column(name="x", format="J", array=[1, 2, 3])]).data
+    cycle = {"tables": [rec, rec]}
+    cycle["self"] = cycle
+    with DataModel() as dm:
+        dm._instance["loop"] = cycle
+        copy_dm = dm.copy()
+
+        copy_cycle = copy_dm._instance["loop"]
+        assert copy_cycle["self"] is copy_cycle
+        first, second = copy_cycle["tables"]
+        assert first is second
+        assert first is not rec
+        assert first.columns is not rec.columns
 
 
 def test_dtype_match():

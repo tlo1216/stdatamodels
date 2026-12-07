@@ -5,6 +5,7 @@ import functools
 import os
 import sys
 import warnings
+import weakref
 from datetime import datetime
 from pathlib import Path, PurePath
 
@@ -43,23 +44,61 @@ _DEFAULT_SCHEMA = {
 _PROTECTED_PATHS = {("meta", "date"), ("meta", "model_type")}
 
 
-def _copy_fitsrec_coldefs(node):
+def _independent_fitsrec(rec):
     """
-    Give each `~astropy.io.fits.FITS_rec` in a deep-copied tree its own column definitions.
+    Return a copy of a `~astropy.io.fits.FITS_rec` that shares nothing with ``rec``.
 
-    ``copy.deepcopy`` copies the array buffer of a ``FITS_rec`` but leaves it
-    pointing at the same ``ColDefs`` object as the original, so changing a
-    column attribute (for example its unit) on a copy would also change the
-    original.
+    ``copy.deepcopy`` of a ``FITS_rec`` copies the buffer, but ``__array_finalize__``
+    leaves the copy sharing the dtype, ``_coldefs``, ``_converted`` and
+    ``_col_weakrefs`` with the original. ``FITS_rec.copy`` is not used because
+    it also strips the listeners from the original's columns.
     """
+    # A plain-ndarray source gives the new record the fresh state that
+    # FITS_rec.__array_finalize__ sets up. A new dtype object is needed
+    # because renaming a column edits the dtype in place.
+    new = rec.view(np.ndarray).copy().view(copy.deepcopy(rec.dtype), type(rec))
+    # table layout (heap and gap sizes, string/bool options), all immutable
+    new.__dict__.update(
+        {
+            key: value
+            for key, value in rec.__dict__.items()
+            if key not in ("_coldefs", "_converted", "_col_weakrefs")
+        }
+    )
+    # cached scaled/string/bool arrays go with the scaling flags on the columns
+    new._converted = copy.deepcopy(rec._converted)
+    new._col_weakrefs = weakref.WeakSet()
+    if rec._coldefs is not None:
+        columns = []
+        for column in rec._coldefs:
+            column = column.copy()
+            # Column.copy shares the listener table with the source column
+            column._listeners = None
+            columns.append(column)
+        new._coldefs = fits.ColDefs(columns)
+        for column in new._coldefs:
+            # bind the column to the new record, as __array_finalize__ does
+            del column.array
+            column._parent_fits_rec = weakref.ref(new)
+        # lets the new record follow column renames, as TableHDU does
+        new._coldefs._add_listener(new)
+    return new
+
+
+def _preset_fitsrec_copies(node, memo, seen=None):
+    """Put an independent copy of each FITS_rec in ``node`` into a deepcopy ``memo``."""
+    seen = set() if seen is None else seen
+    if id(node) in seen:
+        return
+    seen.add(id(node))
     if isinstance(node, fits.FITS_rec):
-        node._coldefs = copy.deepcopy(node._coldefs)
+        memo.setdefault(id(node), _independent_fitsrec(node))
     elif isinstance(node, dict):
         for value in node.values():
-            _copy_fitsrec_coldefs(value)
+            _preset_fitsrec_copies(value, memo, seen)
     elif isinstance(node, list | tuple):
         for value in node:
-            _copy_fitsrec_coldefs(value)
+            _preset_fitsrec_copies(value, memo, seen)
 
 
 class DataModel(properties.ObjectNode):
@@ -469,8 +508,9 @@ class DataModel(properties.ObjectNode):
             A dictionary to use as a memoization table for deep copy.
         """
         if deepcopy:
+            memo = {} if memo is None else memo
+            _preset_fitsrec_copies(source._instance, memo)
             instance = copy.deepcopy(source._instance, memo=memo)
-            _copy_fitsrec_coldefs(instance)
             target._asdf = AsdfFile()
             # assign to private '_tree' to avoid validation caused
             # by either using AsdfFile(instance) or target._asdf = tree
