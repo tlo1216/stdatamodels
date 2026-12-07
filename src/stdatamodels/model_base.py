@@ -43,6 +43,25 @@ _DEFAULT_SCHEMA = {
 _PROTECTED_PATHS = {("meta", "date"), ("meta", "model_type")}
 
 
+def _copy_fitsrec_coldefs(node):
+    """
+    Give each `~astropy.io.fits.FITS_rec` in a deep-copied tree its own column definitions.
+
+    ``copy.deepcopy`` copies the array buffer of a ``FITS_rec`` but leaves it
+    pointing at the same ``ColDefs`` object as the original, so changing a
+    column attribute (for example its unit) on a copy would also change the
+    original.
+    """
+    if isinstance(node, fits.FITS_rec):
+        node._coldefs = copy.deepcopy(node._coldefs)
+    elif isinstance(node, dict):
+        for value in node.values():
+            _copy_fitsrec_coldefs(value)
+    elif isinstance(node, list | tuple):
+        for value in node:
+            _copy_fitsrec_coldefs(value)
+
+
 class DataModel(properties.ObjectNode):
     """Base class of all of the data models."""
 
@@ -451,6 +470,7 @@ class DataModel(properties.ObjectNode):
         """
         if deepcopy:
             instance = copy.deepcopy(source._instance, memo=memo)
+            _copy_fitsrec_coldefs(instance)
             target._asdf = AsdfFile()
             # assign to private '_tree' to avoid validation caused
             # by either using AsdfFile(instance) or target._asdf = tree

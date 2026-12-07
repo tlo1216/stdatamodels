@@ -405,6 +405,20 @@ def test_copy_model():
             assert hasattr(dm2, "meta")
 
 
+def test_copy_fits_table_columns():
+    """Changing a column of a copied model must not change the original."""
+    with TableModel((3,)) as dm:
+        copy_dm = dm.copy()
+
+        assert copy_dm.table.columns is not dm.table.columns
+
+        copy_dm.table.columns["int16_column"].unit = "Jy"
+        assert dm.table.columns["int16_column"].unit is None
+
+        copy_dm.table["int16_column"][0] = 99
+        assert dm.table["int16_column"][0] == 0
+
+
 def test_dtype_match():
     with BasicModel() as dm:
         dm.data = np.array([[1, 2, 3]], np.float32)
