@@ -53,14 +53,18 @@ def _independent_fitsrec(rec):
     ``_col_weakrefs`` with the original. ``FITS_rec.copy`` is not used because
     it also strips the listeners from the original's columns.
     """
-    # A plain-ndarray source gives the new record the fresh state that
-    # FITS_rec.__array_finalize__ sets up. A new dtype object is needed
-    # because renaming a column edits the dtype in place.
-    new = rec.view(np.ndarray).copy().view(copy.deepcopy(rec.dtype), type(rec))
-    # table layout (heap and gap sizes, string/bool options), all immutable
+    # Build the record straight on a copy of the buffer: __array_finalize__ gets no
+    # source object, so no state is shared and no throwaway ColDefs is built, and
+    # the base is a plain array that astropy's field lookup can follow after a
+    # rename. The dtype object is new because renaming a column edits it in place.
+    new = np.ndarray.__new__(
+        type(rec), rec.shape, copy.deepcopy(rec.dtype), buffer=rec.view(np.ndarray).copy()
+    )
+    # remaining table state (heap and gap sizes, string/bool options, GroupData
+    # parameter names and so on); rebuilt below where it must not be shared
     new.__dict__.update(
         {
-            key: value
+            key: copy.deepcopy(value)
             for key, value in rec.__dict__.items()
             if key not in ("_coldefs", "_converted", "_col_weakrefs")
         }
@@ -68,6 +72,7 @@ def _independent_fitsrec(rec):
     # cached scaled/string/bool arrays go with the scaling flags on the columns
     new._converted = copy.deepcopy(rec._converted)
     new._col_weakrefs = weakref.WeakSet()
+    new._coldefs = None
     if rec._coldefs is not None:
         columns = []
         for column in rec._coldefs:
@@ -75,11 +80,13 @@ def _independent_fitsrec(rec):
             # Column.copy shares the listener table with the source column
             column._listeners = None
             columns.append(column)
-        new._coldefs = fits.ColDefs(columns)
+        # keep the ColDefs class, so ASCII tables stay ASCII
+        new._coldefs = type(rec._coldefs)(columns)
         for column in new._coldefs:
             # bind the column to the new record, as __array_finalize__ does
             del column.array
             column._parent_fits_rec = weakref.ref(new)
+            new._col_weakrefs.add(column)
         # lets the new record follow column renames, as TableHDU does
         new._coldefs._add_listener(new)
     return new

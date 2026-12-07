@@ -1,1 +1,1 @@
-Make DataModel.copy give the copy its own FITS table column definitions, so changing a column of the copy no longer changes the original.
+Make DataModel.copy give the copy independent FITS table columns, including cached scaled, string and bool column values, so changing the copy no longer changes the original.

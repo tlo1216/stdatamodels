@@ -409,6 +409,7 @@ def test_copy_model():
 def _check_fitsrec_independent(copy_rec, rec):
     """Assert that ``copy_rec`` is bound only to its own columns and buffer."""
     assert copy_rec.columns is not rec.columns
+    assert set(copy_rec._col_weakrefs) == set(copy_rec.columns.columns)
     for name in copy_rec.names:
         copy_col = copy_rec.columns[name]
         col = rec.columns[name]
@@ -419,7 +420,6 @@ def _check_fitsrec_independent(copy_rec, rec):
         assert not np.shares_memory(copy_col.array, rec)
     assert copy_rec._converted is not rec._converted
     assert copy_rec._col_weakrefs is not rec._col_weakrefs
-    assert set(copy_rec._col_weakrefs) == set(copy_rec.columns.columns)
 
 
 def test_copy_fits_table_columns():
@@ -449,6 +449,7 @@ def test_copy_fits_table_scaled_column(tmp_path):
     """An edit to a scaled column of the original is kept after the copy is read."""
     with fits.open(_scaled_table_file(tmp_path / "scaled.fits"), memmap=False) as hdul:
         rec = hdul[1].data
+        assert list(rec["x"]) == [12, 14, 16]
         with DataModel() as dm:
             dm._instance["tbl"] = rec
             copy_rec = dm.copy()._instance["tbl"]
@@ -519,6 +520,55 @@ def test_copy_fits_table_from_file(tmp_path):
     assert list(table[1:3]["x"]) == [14, 16]
     assert list(table.columns["x"].array) == [12, 14, 16]
     assert table.columns["x"]._parent_fits_rec() is table
+
+
+def test_copy_fits_ascii_table(tmp_path):
+    """An ASCII table stays an ASCII table, and edits to the original are saved."""
+    path = tmp_path / "ascii.fits"
+    fits.TableHDU.from_columns([fits.Column(name="n", format="I5", array=[1, 22, 333])]).writeto(
+        path
+    )
+    with fits.open(path, memmap=False) as hdul:
+        rec = hdul[1].data
+        assert list(rec["n"]) == [1, 22, 333]
+        with DataModel() as dm:
+            dm._instance["tbl"] = rec
+            copy_rec = dm.copy()._instance["tbl"]
+            assert type(copy_rec.columns) is type(rec.columns)
+            assert list(copy_rec["n"]) == [1, 22, 333]
+
+            rec["n"][0] = 7
+            assert list(copy_rec["n"]) == [1, 22, 333]
+            fits.TableHDU(rec).writeto(tmp_path / "saved.fits")
+
+    with fits.open(tmp_path / "saved.fits") as saved:
+        assert list(saved[1].data["n"]) == [7, 22, 333]
+
+
+def test_copy_fits_table_not_1d():
+    """A multi-dimensional record array copies, and a record without columns stays so."""
+    rec = fits.FITS_rec(np.zeros((2, 3), dtype=[("a", "i4")]))
+    plain = np.zeros(3, dtype=[("a", "i4")]).view(fits.FITS_rec)
+    plain._coldefs = None
+    with DataModel() as dm:
+        dm._instance["tbl"] = rec
+        dm._instance["plain"] = plain
+        copy_dm = dm.copy()
+        assert copy_dm._instance["tbl"].shape == (2, 3)
+        assert copy_dm._instance["plain"]._coldefs is None
+
+
+def test_copy_fits_group_data():
+    """Parameter names of a GroupData copy are not shared with the original."""
+    groups = fits.GroupData(
+        np.zeros((3, 2)), parnames=["a", "b"], pardata=[np.arange(3.0)] * 2, bitpix=-64
+    )
+    assert groups.parnames == ["a", "b"]
+    with DataModel() as dm:
+        dm._instance["groups"] = groups
+        copy_groups = dm.copy()._instance["groups"]
+        copy_groups.parnames[0] = "z"
+        assert groups.parnames == ["a", "b"]
 
 
 def test_copy_cyclic_tree():
